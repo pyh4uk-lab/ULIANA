@@ -153,10 +153,10 @@ input:focus{border-color:#4f8cff}
 <script>
 const GDEF_N='Ульяна',GDEF_A='🌷';
 const BROKERS=[
+  'wss://ws-mqtt.dev.rightech.io:443/WSS',
+  'wss://api.sondahub.com/mqtt',
   'wss://mqtt.eclipseprojects.io/mqtt',
-  'wss://broker.emqx.io:8084/mqtt',
-  'wss://broker.hivemq.com:8884/mqtt',
-  'wss://test.mosquitto.org:8081/'
+  'wss://broker.emqx.io:8084/mqtt'
 ];
 
 let personas=[
@@ -305,7 +305,7 @@ function connMqtt(url){
         if(!okLen||idx+len>mqttBuf.length)break;
         const body=mqttBuf.slice(idx,idx+len);
         mqttBuf=mqttBuf.slice(idx+len);
-        if(type===2){ // CONNACK
+        if(type===2){
           if(!settled){
             settled=true;clearTimeout(to);
             if(body[1]===0){
@@ -316,7 +316,7 @@ function connMqtt(url){
               res(url);
             }else{try{s.close()}catch(e){};rej(new Error('connack'))}
           }
-        }else if(type===3){ // PUBLISH
+        }else if(type===3){
           const tlen=(body[0]<<8)|body[1];
           const str=new TextDecoder().decode(body.subarray(2+tlen));
           if(str)onPay(str);
