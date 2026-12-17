@@ -161,7 +161,8 @@ let personas=[
 ];
 let activeId='p1',messages=[],bg=null;
 let mode=null,code=null,topic=null,srv='ntfy.sh';
-let pollTimer=null,lastPoll=0,offT=null,lastSync=0,lastHello=0;
+let streamCtrl=null,pollTimer=null,pingTimer=null,recT=null;
+let lastPoll=0,offT=null,lastSync=0,lastHello=0;
 let guestP=null,myP=null,gTyp=false,gTypT=null,hTyp=false,hTypP=null,hTypT=null,lastTyp=0,typStopT=null,autoJoin=false;
 
 const $=id=>document.getElementById(id);
@@ -241,7 +242,7 @@ function updSt(on){
   if(on){e.classList.add('on');t.textContent='Онлайн'}
   else{e.classList.remove('on');t.textContent=mode==='guest'?'Ждём хоста…':'Оффлайн'}
 }
-function markOn(){updSt(true);clearTimeout(offT);offT=setTimeout(()=>updSt(false),30000)}
+function markOn(){updSt(true);clearTimeout(offT);offT=setTimeout(()=>updSt(false),26000)}
 function enterApp(m){
   mode=m;$('landing').style.display='none';
   const a=$('app');a.dataset.mode=m;a.classList.add('on');
@@ -269,32 +270,112 @@ function delP(id){
   personas.splice(i,1);if(activeId===id)activeId=personas[0]?.id||null;rAll();
 }
 
-/* ===== HTTP-опрос ntfy.sh ===== */
+/* ===== HTTP транспорт через ntfy ===== */
 async function postNtfy(obj){
   if(!topic)return;
-  const s=JSON.stringify(obj);
   try{
-    await fetch(`https://${srv}/${topic}`,{method:'POST',body:s,headers:{'Content-Type':'text/plain'}});
+    await fetch(`https://${srv}/${topic}`,{
+      method:'POST',
+      body:JSON.stringify(obj),
+      headers:{'Content-Type':'text/plain'},
+      cache:'no-store'
+    });
   }catch(e){}
 }
 
-async function pollNtfy(){
-  if(!topic)return;
-  try{
-    const since=lastPoll?`?since=${lastPoll}`:'?poll=1';
-    const r=await fetch(`https://${srv}/${topic}/json${since}`);
-    if(!r.ok)return;
-    const txt=await r.text();
-    const lines=txt.trim().split('\n');
-    for(const l of lines){
-      if(!l.trim())continue;
-      try{
-        const d=JSON.parse(l);
-        if(d.message)onPay(d.message);
-      }catch(e){}
+function stopTransport(){
+  if(streamCtrl){try{streamCtrl.abort()}catch(e){};streamCtrl=null}
+  if(pollTimer){clearInterval(pollTimer);pollTimer=null}
+  clearTimeout(recT);
+}
+
+function startPing(){
+  if(pingTimer)clearInterval(pingTimer);
+  pingTimer=setInterval(()=>{
+    if(!mode)return;
+    postNtfy({type:'ping',fromGuest:mode==='guest'});
+    if(mode==='guest'&&myP&&Date.now()-lastHello>8000){
+      postNtfy({type:'hello',name:myP.name,avatar:myP.avatar,color:myP.color});
+      lastHello=Date.now();
     }
-    lastPoll=Math.floor(Date.now()/1000);
-  }catch(e){}
+  },8000);
+}
+
+function startPolling(){
+  if(pollTimer)return;
+  const doPoll=async()=>{
+    if(!topic||!mode)return;
+    try{
+      const since=lastPoll?`&since=${Math.max(0,lastPoll-1)}`:'';
+      const r=await fetch(`https://${srv}/${topic}/json?poll=1${since}`,{cache:'no-store'});
+      if(!r.ok)return;
+      const txt=await r.text();
+      txt.split('\n').forEach(l=>{
+        l=l.trim();if(!l)return;
+        try{
+          const d=JSON.parse(l);
+          if(d.event==='message'&&d.message)onPay(d.message);
+        }catch(e){}
+      });
+      lastPoll=Math.floor(Date.now()/1000);
+    }catch(e){}
+  };
+  doPoll();
+  pollTimer=setInterval(doPoll,4000);
+}
+
+async function runStream(){
+  if(!topic||!mode)return false;
+  const ctrl=new AbortController();
+  streamCtrl=ctrl;
+  try{
+    const r=await Promise.race([
+      fetch(`https://${srv}/${topic}/json?since=5m`,{cache:'no-store',signal:ctrl.signal}),
+      new Promise((_,rej)=>setTimeout(()=>rej(new Error('timeout')),7000))
+    ]);
+    if(!r.ok||!r.body)throw new Error('bad');
+    if(pollTimer){clearInterval(pollTimer);pollTimer=null}
+    const reader=r.body.getReader();
+    const dec=new TextDecoder();
+    let buf='';
+    (async()=>{
+      try{
+        while(true){
+          const {done,value}=await reader.read();
+          if(done)break;
+          buf+=dec.decode(value,{stream:true});
+          let idx;
+          while((idx=buf.indexOf('\n'))>=0){
+            const line=buf.slice(0,idx).trim();
+            buf=buf.slice(idx+1);
+            if(!line)continue;
+            try{
+              const d=JSON.parse(line);
+              if(d.event==='message'&&d.message)onPay(d.message);
+            }catch(e){}
+          }
+        }
+      }catch(e){}
+      if(mode&&streamCtrl===ctrl){
+        streamCtrl=null;
+        recT=setTimeout(()=>{if(mode)startTransport()},2000);
+      }
+    })();
+    return true;
+  }catch(e){
+    try{ctrl.abort()}catch(x){}
+    if(streamCtrl===ctrl)streamCtrl=null;
+    return false;
+  }
+}
+
+async function startTransport(){
+  stopTransport();
+  const ok=await runStream();
+  if(!ok&&mode){
+    startPolling();
+    recT=setTimeout(()=>{if(mode)startTransport()},7000);
+  }
 }
 
 function onPay(raw){
@@ -387,44 +468,50 @@ function procImg(f){
   });
 }
 
-function startPolling(){
-  if(pollTimer)clearInterval(pollTimer);
-  pollNtfy();
-  pollTimer=setInterval(pollNtfy,1500);
+async function testServer(sv){
+  try{
+    const r=await fetch(`https://${sv}/${topic}/json?poll=1`,{cache:'no-store'});
+    if(!r.ok)return false;
+    const t=await r.text();
+    const tr=t.trim();
+    return !tr || tr.startsWith('{');
+  }catch(e){return false}
 }
-function stopPolling(){if(pollTimer){clearInterval(pollTimer);pollTimer=null}}
 
 async function createRoom(){
-  code=genCode();topic='ulyana_chat_v5_'+code.toLowerCase();
+  code=genCode();topic='ulyana_chat_v6_'+code.toLowerCase();
   let ok=false;
-  for(const s of SERVERS){
-    try{
-      const r=await fetch(`https://${s}/${topic}/json?poll=1`);
-      if(r.ok){srv=s;ok=true;break}
-    }catch(e){}
+  for(const sv of SERVERS){
+    if(await testServer(sv)){srv=sv;ok=true;break}
   }
   if(!ok){alert('Сервер связи недоступен. Проверь интернет.');return}
-  $('rcode').textContent=code;$('hint').textContent='Отправь ссылку Ульяне';$('copyBtn').classList.add('on');
+  $('rcode').textContent=code;
+  $('hint').textContent='Отправь ссылку Ульяне';
+  $('copyBtn').classList.add('on');
   enterApp('host');updSt(false);
-  startPolling();
+  startTransport();
+  startPing();
   postNtfy({type:'ping',fromGuest:false});
 }
+
 async function joinRoom(c,n,a,s){
   c=(c||'').trim().toUpperCase();n=(n||'').trim()||GDEF_N;
   if(!c){alert('Введи код');return}
-  code=c;topic='ulyana_chat_v5_'+c.toLowerCase();
+  code=c;topic='ulyana_chat_v6_'+c.toLowerCase();
   myP={name:n,avatar:(a||'').trim()||GDEF_A,color:hColor(n)};
-  srv=s||'ntfy.sh';
-  try{
-    const r=await fetch(`https://${srv}/${topic}/json?poll=1`);
-    if(!r.ok)throw new Error('bad');
-  }catch(e){
+  const list=s?[s,...SERVERS.filter(x=>x!==s)]:SERVERS;
+  let ok=false;
+  for(const sv of list){
+    if(await testServer(sv)){srv=sv;ok=true;break}
+  }
+  if(!ok){
     alert('Не удалось подключиться. Проверь код и интернет.');
     if(autoJoin){history.replaceState(null,'',location.pathname);location.reload()}
     return;
   }
   enterApp('guest');
-  startPolling();
+  startTransport();
+  startPing();
   postNtfy({type:'hello',name:myP.name,avatar:myP.avatar,color:myP.color});lastHello=Date.now();
   postNtfy({type:'ping',fromGuest:true});
 }
@@ -439,7 +526,7 @@ function initLanding(){
     };
   });
   $('createBtn').onclick=createRoom;
-  $('joinBtn').onclick=()=>joinRoom($('codeIn').value,'','','ntfy.sh');
+  $('joinBtn').onclick=()=>joinRoom($('codeIn').value,'','','');
 }
 function initApp(){
   $('addBtn').onclick=addP;
@@ -449,8 +536,7 @@ function initApp(){
   $('rcode').onclick=()=>{if(code)copyT(code,$('rcode'),code)};
   $('copyBtn').onclick=()=>{
     if(!code)return;
-    let link=location.href.split('?')[0].split('#')[0]+'?room='+code;
-    if(srv!=='ntfy.sh')link+='&srv='+encodeURIComponent(srv);
+    const link=location.href.split('?')[0].split('#')[0]+'?room='+code+'&srv='+encodeURIComponent(srv);
     copyT(link,$('copyBtn'),'🔗 Скопировать ссылку');
   };
   $('bgFile').onchange=async e=>{
@@ -465,10 +551,17 @@ function initApp(){
     if(Date.now()-lastTyp>2500)sendTypNow();
     clearTimeout(typStopT);typStopT=setTimeout(sendTypStop,3200);
   });
+  document.addEventListener('visibilitychange',()=>{
+    if(!document.hidden&&mode){
+      postNtfy({type:'ping',fromGuest:mode==='guest'});
+      if(mode==='guest'&&myP)postNtfy({type:'hello',name:myP.name,avatar:myP.avatar,color:myP.color});
+      if(!streamCtrl)startTransport();
+    }
+  });
 }
 
 (function(){
-  const p=new URLSearchParams(location.search),r=p.get('room'),s=p.get('srv')||'ntfy.sh';
+  const p=new URLSearchParams(location.search),r=p.get('room'),s=p.get('srv')||'';
   initApp();
   if(r){
     autoJoin=true;
