@@ -126,7 +126,7 @@ input:focus{border-color:#4f8cff}
       <h1>Комната</h1>
       <div class="rcode" id="rcode">—</div>
       <button class="btn g" id="copyBtn">🔗 Скопировать ссылку</button>
-      <div class="hint" id="hint">Создай комнату</div>
+      <div class="hint" id="hint">Создай комнату (нужен VPN)</div>
     </div>
     <button class="btn g" id="clearBtn" style="margin-top:auto">Очистить чат</button>
   </aside>
@@ -152,7 +152,12 @@ input:focus{border-color:#4f8cff}
 
 <script>
 const GDEF_N='Ульяна',GDEF_A='🌷';
-const SERVERS=['ntfy.sh','ntfy.envs.net','ntfy.mzte.de'];
+const BROKERS=[
+  'wss://broker.emqx.io:8084/mqtt',
+  'wss://broker.hivemq.com:8884/mqtt',
+  'wss://mqtt.eclipseprojects.io/mqtt',
+  'wss://test.mosquitto.org:8081/'
+];
 
 let personas=[
   {id:'p1',name:'Алекс',avatar:'🦊',color:'#ff6b6b'},
@@ -160,12 +165,9 @@ let personas=[
   {id:'p3',name:'Гость',avatar:'👤',color:'#ffd93d'}
 ];
 let activeId='p1',messages=[],bg=null;
-let mode=null,code=null,topic=null,srv='ntfy.sh';
-let pollT=null,pingT=null,polling=false,lastSince=0,offT=null;
-let seenIds=new Set(),chunks={};
-let guestP=null,myP=null,gotSync=false;
-let gTyp=false,gTypT=null,hTyp=false,hTypP=null,hTypT=null,lastTyp=0,typStopT=null;
-let autoJoin=false,sendQ=Promise.resolve();
+let mode=null,code=null,topic=null,brokerIdx=0;
+let ws=null,wsOk=false,mqttBuf=new Uint8Array(0),recT=null,offT=null,pingT=null,lastSync=0,lastHello=0;
+let guestP=null,myP=null,gTyp=false,gTypT=null,hTyp=false,hTypP=null,hTypT=null,lastTyp=0,typStopT=null,autoJoin=false;
 
 const $=id=>document.getElementById(id);
 const uid=()=>'p'+Math.random().toString(36).slice(2,9);
@@ -240,12 +242,13 @@ function updSt(on){
   if(on){e.classList.add('on');t.textContent='Онлайн'}
   else{e.classList.remove('on');t.textContent=mode==='guest'?'Ждём хоста…':'Оффлайн'}
 }
-function markOn(){updSt(true);clearTimeout(offT);offT=setTimeout(()=>updSt(false),26000)}
+function markOn(){updSt(true);clearTimeout(offT);offT=setTimeout(()=>updSt(false),18000)}
 function enterApp(m){
   mode=m;$('landing').style.display='none';
   const a=$('app');a.dataset.mode=m;a.classList.add('on');
   rAll();rMsgs();rBg();rTyp();updSt(false);
 }
+
 function addP(){
   const n=$('pName').value.trim(),a=$('pAv').value.trim(),c=$('pCol').value;
   if(!n){alert('Введи имя');return}
@@ -267,106 +270,125 @@ function delP(id){
   personas.splice(i,1);if(activeId===id)activeId=personas[0]?.id||null;rAll();
 }
 
-/* ===== отправка ===== */
-function sendRaw(str){
-  sendQ=sendQ.then(()=>fetch(`https://${srv}/${topic}`,{method:'POST',body:str,headers:{'Content-Type':'text/plain'},cache:'no-store'})).catch(()=>{}).then(()=>new Promise(r=>setTimeout(r,25)));
-}
-function splitByBytes(str,max){
-  const enc=new TextEncoder(),out=[];let cur='',curB=0;
-  for(const ch of str){
-    const b=enc.encode(ch).length;
-    if(curB+b>max&&cur){out.push(cur);cur='';curB=0}
-    cur+=ch;curB+=b;
-  }
-  if(cur)out.push(cur);
-  return out;
-}
-function postNtfy(obj){
-  if(!topic)return;
-  const s=JSON.stringify(obj);
-  if(new TextEncoder().encode(s).length<=2600){sendRaw(s);return}
-  const cid=uid(),parts=splitByBytes(s,2200);
-  parts.forEach((part,i)=>sendRaw(JSON.stringify({type:'chunk',cid,i,n:parts.length,d:part})));
-}
-
-/* ===== приём ===== */
-async function pollOnce(){
-  if(polling||!topic||!mode)return;
-  polling=true;
-  try{
-    const u=`https://${srv}/${topic}/json?poll=1${lastSince?`&since=${lastSince}`:''}&t=${Date.now()}`;
-    const r=await fetch(u,{cache:'no-store'});
-    if(!r.ok)return;
-    const txt=await r.text();
-    let maxT=lastSince;
-    txt.split('\n').forEach(line=>{
-      line=line.trim();if(!line)return;
-      let env;try{env=JSON.parse(line)}catch(e){return}
-      if(typeof env.time==='number'&&env.time>maxT)maxT=env.time;
-      if(env.id){
-        if(seenIds.has(env.id))return;
-        seenIds.add(env.id);
-        if(seenIds.size>1500)seenIds.clear();
+/* ===== MQTT over WebSocket ===== */
+function encLen(n){const o=[];do{let d=n%128;n=Math.floor(n/128);if(n>0)d|=128;o.push(d)}while(n>0);return o}
+function connMqtt(url){
+  return new Promise((res,rej)=>{
+    let settled=false,subSent=false;
+    let s;
+    try{s=new WebSocket(url,'mqtt')}catch(e){rej(e);return}
+    s.binaryType='arraybuffer';
+    const to=setTimeout(()=>{if(!settled){settled=true;try{s.close()}catch(e){};rej(new Error('timeout'))}},6000);
+    s.onopen=()=>{
+      const cid='u'+Math.random().toString(36).slice(2,10);
+      const proto=new TextEncoder().encode('MQTT');
+      const c=new TextEncoder().encode(cid);
+      const body=[0,proto.length,...proto,4,2,0,60,0,c.length,...c];
+      s.send(new Uint8Array([0x10,...encLen(body.length),...body]));
+    };
+    s.onmessage=ev=>{
+      const buf=new Uint8Array(ev.data);
+      const merged=new Uint8Array(mqttBuf.length+buf.length);
+      merged.set(mqttBuf);merged.set(buf,mqttBuf.length);mqttBuf=merged;
+      while(mqttBuf.length>=2){
+        const type=mqttBuf[0]>>4;
+        let idx=1,mult=1,len=0,okLen=false;
+        while(idx<mqttBuf.length){
+          const b=mqttBuf[idx++];
+          len+=(b&127)*mult;
+          if(!(b&128)){okLen=true;break}
+          mult*=128;
+        }
+        if(!okLen||idx+len>mqttBuf.length)break;
+        const body=mqttBuf.slice(idx,idx+len);
+        mqttBuf=mqttBuf.slice(idx+len);
+        if(type===2){
+          if(body[1]===0&&!subSent){
+            subSent=true;ws=s;wsOk=true;
+            const t=new TextEncoder().encode(topic);
+            const sb=[0,1,t.length>>8,t.length&255,...t,0];
+            s.send(new Uint8Array([0x82,...encLen(sb.length),...sb]));
+          }
+        }else if(type===9){
+          if(!settled){settled=true;clearTimeout(to);res(url)}
+        }else if(type===3){
+          const tlen=(body[0]<<8)|body[1];
+          const str=new TextDecoder().decode(body.subarray(2+tlen));
+          if(str)onPay(str);
+        }
       }
-      if(env.event==='message'&&env.message)onPay(env.message);
-    });
-    if(maxT>0)lastSince=maxT;
-  }catch(e){}
-  finally{polling=false}
+    };
+    s.onerror=()=>{if(!settled){settled=true;clearTimeout(to);rej(new Error('err'))}};
+    s.onclose=()=>{
+      if(!settled){settled=true;clearTimeout(to);rej(new Error('closed'))}
+      if(ws===s){
+        wsOk=false;
+        if(mode){
+          clearTimeout(recT);
+          recT=setTimeout(()=>{
+            connMqtt(BROKERS[brokerIdx]).then(()=>{
+              if(mode==='guest'&&myP){pub({type:'hello',name:myP.name,avatar:myP.avatar,color:myP.color})}
+              pub({type:'ping',fromGuest:mode==='guest'});
+            }).catch(()=>{});
+          },2000);
+        }
+      }
+    };
+  });
+}
+async function connectBroker(idx){brokerIdx=idx;await connMqtt(BROKERS[idx])}
+
+function pub(o){
+  if(!topic||!wsOk||!ws||ws.readyState!==1)return;
+  const s=JSON.stringify(o);
+  const t=new TextEncoder().encode(topic);
+  const p=new TextEncoder().encode(s);
+  const body=[t.length>>8,t.length&255,...t,...p];
+  try{ws.send(new Uint8Array([0x30,...encLen(body.length),...body]))}catch(e){}
 }
 
 function onPay(raw){
   let d;try{d=JSON.parse(raw)}catch(e){return}
   if(!d||!d.type)return;
-  if(d.type==='chunk'){
-    const c=chunks[d.cid]||(chunks[d.cid]={parts:new Array(d.n),cnt:0});
-    if(c.parts[d.i]===undefined){
-      c.parts[d.i]=d.d;c.cnt++;
-      if(c.cnt===d.n){delete chunks[d.cid];onPay(c.parts.join(''))}
-    }
-    return;
-  }
   if(d.type==='ping'){
     const other=(mode==='host'&&d.fromGuest)||(mode==='guest'&&!d.fromGuest);
-    if(other)markOn();
+    if(other){
+      markOn();
+      if(mode==='host'&&Date.now()-lastSync>4000){pub({type:'sync',messages,bg});lastSync=Date.now()}
+      if(mode==='guest'&&myP&&Date.now()-lastHello>4000){pub({type:'hello',name:myP.name,avatar:myP.avatar,color:myP.color});lastHello=Date.now()}
+    }
     return;
   }
   if(d.type==='hello'&&mode==='host'){
     guestP={name:d.name||GDEF_N,avatar:d.avatar||GDEF_A,color:d.color||hColor(d.name)};
     markOn();gTyp=false;clearTimeout(gTypT);rTyp();
-    postNtfy({type:'sync',messages,bg});
-    return;
+    pub({type:'sync',messages,bg});lastSync=Date.now();return;
   }
   if(d.type==='sync'&&mode==='guest'){
-    const map=new Map();(d.messages||[]).forEach(m=>map.set(m.id,m));
-    messages.forEach(m=>{if(!map.has(m.id))map.set(m.id,m)});
+    const map=new Map();(d.messages||[]).forEach(m=>map.set(m.id,m));messages.forEach(m=>{if(!map.has(m.id))map.set(m.id,m)});
     messages=Array.from(map.values());
     if(d.bg!==undefined){bg=d.bg||null;rBg()}
-    rMsgs();markOn();gotSync=true;
+    rMsgs();markOn();
+    if(myP&&Date.now()-lastHello>3000){pub({type:'hello',name:myP.name,avatar:myP.avatar,color:myP.color});lastHello=Date.now()}
     return;
   }
   if(d.type==='msg'){
-    if(d.fromGuest){
-      if(mode==='host'){
-        if(messages.some(m=>m.id===d.id))return;
-        if(!guestP)guestP={name:d.name,avatar:d.avatar,color:d.color};
-        messages.push(d);gTyp=false;clearTimeout(gTypT);rTyp();rMsgs();markOn();
-      }else{
-        if(!messages.some(m=>m.id===d.id)){messages.push(d);rMsgs()}
-      }
-    }else{
-      if(mode==='guest'){
-        if(messages.some(m=>m.id===d.id))return;
-        messages.push(d);hTyp=false;clearTimeout(hTypT);rTyp();rMsgs();markOn();
-      }
+    if(mode==='host'&&!d.fromGuest)return;
+    if(mode==='guest'&&d.fromGuest){if(!messages.some(m=>m.id===d.id)){messages.push(d);rMsgs()}return}
+    if(mode==='host'&&d.fromGuest){
+      if(messages.some(m=>m.id===d.id))return;
+      if(!guestP)guestP={name:d.name,avatar:d.avatar,color:d.color};
+      messages.push(d);gTyp=false;clearTimeout(gTypT);rTyp();rMsgs();markOn();
+    }else if(mode==='guest'&&!d.fromGuest){
+      if(messages.some(m=>m.id===d.id))return;
+      messages.push(d);hTyp=false;clearTimeout(hTypT);rTyp();rMsgs();markOn();
     }
     return;
   }
   if(d.type==='bg'&&mode==='guest'){bg=d.bg||null;rBg();return}
   if(d.type==='clear'&&mode==='guest'){messages=[];rMsgs();return}
   if(d.type==='typing'||d.type==='typing-stop'){
-    const other=(mode==='host'&&d.fromGuest)||(mode==='guest'&&!d.fromGuest);
-    if(!other)return;
+    const other=(mode==='host'&&d.fromGuest)||(mode==='guest'&&!d.fromGuest);if(!other)return;
     if(d.type==='typing-stop'){
       if(mode==='host'){gTyp=false;clearTimeout(gTypT)}else{hTyp=false;clearTimeout(hTypT)}
       rTyp();
@@ -381,21 +403,21 @@ function onPay(raw){
 
 function sendTypNow(){
   if(!$('msgInput').value.trim())return;
-  if(mode==='host'){const p=personas.find(x=>x.id===activeId);if(!p)return;postNtfy({type:'typing',fromGuest:false,name:p.name,avatar:p.avatar,color:p.color})}
-  else if(mode==='guest'&&myP)postNtfy({type:'typing',fromGuest:true,name:myP.name,avatar:myP.avatar,color:myP.color});
+  if(mode==='host'){const p=personas.find(x=>x.id===activeId);if(!p)return;pub({type:'typing',fromGuest:false,name:p.name,avatar:p.avatar,color:p.color})}
+  else if(mode==='guest'&&myP)pub({type:'typing',fromGuest:true,name:myP.name,avatar:myP.avatar,color:myP.color});
   lastTyp=Date.now();
 }
-function sendTypStop(){if(!mode)return;postNtfy({type:'typing-stop',fromGuest:mode==='guest'});lastTyp=0}
+function sendTypStop(){if(!mode)return;pub({type:'typing-stop',fromGuest:mode==='guest'});lastTyp=0}
 function sendMsg(){
   const t=$('msgInput').value.trim();if(!t)return;
   sendTypStop();
   if(mode==='host'){
     const p=personas.find(x=>x.id===activeId);if(!p){alert('Выбери персонажа');return}
     const m={id:uid(),fromGuest:false,name:p.name,avatar:p.avatar,color:p.color,text:t,time:nTime()};
-    messages.push(m);$('msgInput').value='';rMsgs();postNtfy({type:'msg',...m});
+    messages.push(m);$('msgInput').value='';rMsgs();pub({type:'msg',...m});
   }else if(mode==='guest'&&myP){
     const m={id:uid(),fromGuest:true,name:myP.name,avatar:myP.avatar,color:myP.color,text:t,time:nTime()};
-    messages.push(m);$('msgInput').value='';rMsgs();postNtfy({type:'msg',...m});
+    messages.push(m);$('msgInput').value='';rMsgs();pub({type:'msg',...m});
   }
 }
 function procImg(f){
@@ -404,10 +426,10 @@ function procImg(f){
     r.onload=e=>{
       const im=new Image();
       im.onload=()=>{
-        const max=500;let w=im.width,h=im.height;
+        const max=450;let w=im.width,h=im.height;
         if(w>max||h>max){const k=Math.min(max/w,max/h);w=Math.round(w*k);h=Math.round(h*k)}
         const c=document.createElement('canvas');c.width=w;c.height=h;
-        c.getContext('2d').drawImage(im,0,0,w,h);res(c.toDataURL('image/jpeg',.5));
+        c.getContext('2d').drawImage(im,0,0,w,h);res(c.toDataURL('image/jpeg',.45));
       };
       im.src=e.target.result;
     };
@@ -415,63 +437,33 @@ function procImg(f){
   });
 }
 
-/* ===== запуск транспорта ===== */
-function startPoll(){
-  if(pollT)clearInterval(pollT);
-  polling=false;pollOnce();
-  pollT=setInterval(pollOnce,3000);
-}
-function startPing(){
-  if(pingT)clearInterval(pingT);
-  const loop=()=>{
-    if(!mode)return;
-    postNtfy({type:'ping',fromGuest:mode==='guest'});
-    if(mode==='guest'&&!gotSync)postNtfy({type:'hello',name:myP.name,avatar:myP.avatar,color:myP.color});
-  };
-  loop();
-  pingT=setInterval(loop,10000);
-}
-async function testServer(sv){
-  try{
-    const r=await fetch(`https://${sv}/${topic}/json?poll=1&t=${Date.now()}`,{cache:'no-store'});
-    if(!r.ok)return false;
-    const t=(await r.text()).trim();
-    return !t||t.startsWith('{');
-  }catch(e){return false}
-}
-
 async function createRoom(){
-  code=genCode();topic='ulyana_chat_v7_'+code.toLowerCase();
+  code=genCode();topic='ulyana_chat_v8_'+code.toLowerCase();
   let ok=false;
-  for(const sv of SERVERS){if(await testServer(sv)){srv=sv;ok=true;break}}
-  if(!ok){alert('Сервер связи недоступен. Проверь интернет.');return}
+  for(let i=0;i<BROKERS.length;i++){
+    try{await connectBroker(i);ok=true;break}catch(e){}
+  }
+  if(!ok){alert('Не удалось подключиться. Включи VPN на телефоне и попробуй снова.');return}
   $('rcode').textContent=code;
-  $('hint').textContent='Отправь ссылку Ульяне';
+  $('hint').textContent='Отправь ссылку Ульяне (у неё тоже должен быть VPN)';
   $('copyBtn').classList.add('on');
   enterApp('host');
-  lastSince=0;seenIds.clear();chunks={};gotSync=false;
-  startPoll();startPing();
-  postNtfy({type:'ping',fromGuest:false});
+  pub({type:'ping',fromGuest:false});
 }
-
-async function joinRoom(c,n,a,s){
+async function joinRoom(c,n,a,b){
   c=(c||'').trim().toUpperCase();n=(n||'').trim()||GDEF_N;
   if(!c){alert('Введи код');return}
-  code=c;topic='ulyana_chat_v7_'+c.toLowerCase();
+  code=c;topic='ulyana_chat_v8_'+c.toLowerCase();
   myP={name:n,avatar:(a||'').trim()||GDEF_A,color:hColor(n)};
-  const list=s?[s,...SERVERS.filter(x=>x!==s)]:SERVERS;
+  const idx=Math.min(Math.max(parseInt(b)||0,0),BROKERS.length-1);
   let ok=false;
-  for(const sv of list){if(await testServer(sv)){srv=sv;ok=true;break}}
-  if(!ok){
-    alert('Не удалось подключиться. Проверь код и интернет.');
-    if(autoJoin){history.replaceState(null,'',location.pathname);location.reload()}
-    return;
+  for(let attempt=0;attempt<2;attempt++){
+    try{await connectBroker(idx);ok=true;break}catch(e){}
   }
+  if(!ok){alert('Не удалось войти в комнату. Убедись, что VPN включён на обоих телефонах, и открой ссылку заново.');return}
   enterApp('guest');
-  lastSince=0;seenIds.clear();chunks={};gotSync=false;
-  startPoll();startPing();
-  postNtfy({type:'hello',name:myP.name,avatar:myP.avatar,color:myP.color});
-  postNtfy({type:'ping',fromGuest:true});
+  pub({type:'hello',name:myP.name,avatar:myP.avatar,color:myP.color});lastHello=Date.now();
+  pub({type:'ping',fromGuest:true});
 }
 
 function initLanding(){
@@ -484,41 +476,54 @@ function initLanding(){
     };
   });
   $('createBtn').onclick=createRoom;
-  $('joinBtn').onclick=()=>joinRoom($('codeIn').value,'','','');
+  $('joinBtn').onclick=()=>joinRoom($('codeIn').value,'','',0);
 }
 function initApp(){
   $('addBtn').onclick=addP;
   $('sendBtn').onclick=sendMsg;
   $('msgInput').addEventListener('keydown',e=>{if(e.key==='Enter'){e.preventDefault();sendMsg()}});
-  $('clearBtn').onclick=()=>{if(!messages.length||!confirm('Очистить чат?'))return;messages=[];rMsgs();postNtfy({type:'clear'})};
+  $('clearBtn').onclick=()=>{if(!messages.length||!confirm('Очистить чат?'))return;messages=[];rMsgs();pub({type:'clear'})};
   $('rcode').onclick=()=>{if(code)copyT(code,$('rcode'),code)};
   $('copyBtn').onclick=()=>{
     if(!code)return;
-    const link=location.href.split('?')[0].split('#')[0]+'?room='+code+'&srv='+encodeURIComponent(srv);
+    const link=location.href.split('?')[0].split('#')[0]+'?room='+code+'&b='+brokerIdx;
     copyT(link,$('copyBtn'),'🔗 Скопировать ссылку');
   };
   $('bgFile').onchange=async e=>{
     const f=e.target.files[0];if(!f)return;
-    try{bg=await procImg(f);rBg();postNtfy({type:'bg',bg})}catch(x){alert('Ошибка картинки')}
+    try{bg=await procImg(f);rBg();pub({type:'bg',bg})}catch(x){alert('Ошибка картинки')}
     e.target.value='';
   };
-  $('bgOk').onclick=()=>{const u=$('bgUrl').value.trim();if(!u)return;bg=u;rBg();postNtfy({type:'bg',bg})};
-  $('bgClear').onclick=()=>{bg=null;$('bgUrl').value='';rBg();postNtfy({type:'bg',bg:null})};
+  $('bgOk').onclick=()=>{const u=$('bgUrl').value.trim();if(!u)return;bg=u;rBg();pub({type:'bg',bg})};
+  $('bgClear').onclick=()=>{bg=null;$('bgUrl').value='';rBg();pub({type:'bg',bg:null})};
   $('msgInput').addEventListener('input',()=>{
     if(!$('msgInput').value.trim()){clearTimeout(typStopT);sendTypStop();return}
     if(Date.now()-lastTyp>2500)sendTypNow();
     clearTimeout(typStopT);typStopT=setTimeout(sendTypStop,3200);
   });
+  if(pingT)clearInterval(pingT);
+  pingT=setInterval(()=>{
+    if(mode&&wsOk){
+      pub({type:'ping',fromGuest:mode==='guest'});
+      if(ws&&ws.readyState===1)ws.send(new Uint8Array([0xC0,0]));
+    }
+  },5000);
+  document.addEventListener('visibilitychange',()=>{
+    if(!document.hidden&&mode&&wsOk){
+      pub({type:'ping',fromGuest:mode==='guest'});
+      if(mode==='guest'&&myP)pub({type:'hello',name:myP.name,avatar:myP.avatar,color:myP.color});
+    }
+  });
 }
 
 (function(){
-  const p=new URLSearchParams(location.search),r=p.get('room'),s=p.get('srv')||'';
+  const p=new URLSearchParams(location.search),r=p.get('room'),b=p.get('b')||'0';
   initApp();
   if(r){
     autoJoin=true;
     const n=(p.get('name')||GDEF_N).trim()||GDEF_N,a=(p.get('avatar')||GDEF_A).trim()||GDEF_A;
     $('landing').innerHTML=`<div class="card" style="text-align:center"><h2>Подключение…</h2><p style="color:#9aa4b2;margin-top:8px">Комната: ${r.toUpperCase()}</p></div>`;
-    joinRoom(r,n,a,s);
+    joinRoom(r,n,a,b);
   }else initLanding();
 })();
 </script>
