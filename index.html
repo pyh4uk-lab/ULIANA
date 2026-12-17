@@ -6,12 +6,12 @@
 <title>Чат</title>
 <style>
 *{box-sizing:border-box;margin:0;padding:0;-webkit-tap-highlight-color:transparent}
-html,body{height:100%;background:#0f1115;color:#e6e8eb;font-family:system-ui,-apple-system,sans-serif;overflow:hidden}
+html,body{height:100%;background:#0f1115;color:#e6e8eb;font:14px system-ui,-apple-system,sans-serif;overflow:hidden}
 .landing{position:fixed;inset:0;z-index:100;background:#0f1115;display:flex;align-items:center;justify-content:center;padding:20px}
 .card{background:#171a21;border:1px solid #262b36;border-radius:16px;padding:24px;max-width:440px;width:100%;display:flex;flex-direction:column;gap:14px}
 .card h2{font-size:21px;text-align:center}
 .tabs{display:flex;gap:4px;background:#12151b;padding:4px;border-radius:10px}
-.tabs button{flex:1;background:none;border:none;color:#9aa4b2;padding:8px;border-radius:8px;font-size:14px;font-weight:500}
+.tabs button{flex:1;background:none;border:none;color:#9aa4b2;padding:8px;border-radius:8px;font-weight:500}
 .tabs button.active{background:#4f8cff;color:#fff}
 .panel{display:none;flex-direction:column;gap:10px}
 .panel.active{display:flex}
@@ -51,7 +51,7 @@ input:focus{border-color:#4f8cff}
 .mh{display:flex;gap:6px;align-items:baseline}
 .mn{font-size:13px;font-weight:600}
 .mt{font-size:10px;color:#6b7280}
-.mx{background:rgba(30,34,43,.92);padding:9px 13px;border-radius:14px 14px 14px 4px;font-size:14px;line-height:1.4;word-break:break-word;backdrop-filter:blur(6px)}
+.mx{background:rgba(30,34,43,.92);padding:9px 13px;border-radius:14px 14px 14px 4px;font-size:14px;line-height:1.4;word-break:break-word}
 .typ{display:none;align-items:center;gap:8px;padding:6px 16px;font-size:13px;color:#9aa4b2;background:#171a21;border-top:1px dashed #262b36}
 .typ.on{display:flex}
 .typ i{width:5px;height:5px;border-radius:50%;background:#9aa4b2;display:inline-block;animation:b 1.2s infinite}
@@ -161,9 +161,11 @@ let personas=[
 ];
 let activeId='p1',messages=[],bg=null;
 let mode=null,code=null,topic=null,srv='ntfy.sh';
-let streamCtrl=null,pollTimer=null,pingTimer=null,recT=null;
-let lastPoll=0,offT=null,lastSync=0,lastHello=0;
-let guestP=null,myP=null,gTyp=false,gTypT=null,hTyp=false,hTypP=null,hTypT=null,lastTyp=0,typStopT=null,autoJoin=false;
+let pollT=null,pingT=null,polling=false,lastSince=0,offT=null;
+let seenIds=new Set(),chunks={};
+let guestP=null,myP=null,gotSync=false;
+let gTyp=false,gTypT=null,hTyp=false,hTypP=null,hTypT=null,lastTyp=0,typStopT=null;
+let autoJoin=false,sendQ=Promise.resolve();
 
 const $=id=>document.getElementById(id);
 const uid=()=>'p'+Math.random().toString(36).slice(2,9);
@@ -173,7 +175,6 @@ const genCode=()=>{const c='ABCDEFGHJKLMNPQRSTUVWXYZ23456789';let s='';for(let i
 const hColor=s=>{const c=['#ff6b6b','#4ecdc4','#ffd93d','#a78bfa','#f472b6','#60a5fa','#34d399','#fb923c'];let h=0;s=s||'x';for(let i=0;i<s.length;i++)h=(h*31+s.charCodeAt(i))|0;return c[Math.abs(h)%c.length]};
 
 function copyT(t,b,o){const d=()=>{b.textContent='✓ Скопировано';setTimeout(()=>b.textContent=o,1400)};if(navigator.clipboard){navigator.clipboard.writeText(t).then(d).catch(()=>prompt('Копируй:',t))}else prompt('Копируй:',t)}
-
 function avEl(a,c,s){const e=document.createElement('div');e.className='av';if(s){e.style.width=e.style.height=s+'px';e.style.fontSize=(s*.55)+'px'}if(isImg(a))e.innerHTML=`<img src="${a.replace(/"/g,'&quot;')}">`;else{e.textContent=a||'?';e.style.background=c||'#4f8cff'}return e}
 
 function rPersons(){
@@ -226,10 +227,7 @@ function rMsgs(){
   });
   if(bot)el.scrollTop=el.scrollHeight;
 }
-function rBg(){
-  const e=$('msgs');
-  e.style.backgroundImage=bg?`linear-gradient(rgba(15,17,21,.72),rgba(15,17,21,.72)),url("${bg}")`:'';
-}
+function rBg(){const e=$('msgs');e.style.backgroundImage=bg?`linear-gradient(rgba(15,17,21,.72),rgba(15,17,21,.72)),url("${bg}")`:''}
 function rTyp(){
   const e=$('typ'),w=$('typWho');
   if(mode==='host'&&gTyp&&guestP){w.textContent=guestP.name+' печатает';e.classList.add('on')}
@@ -248,7 +246,6 @@ function enterApp(m){
   const a=$('app');a.dataset.mode=m;a.classList.add('on');
   rAll();rMsgs();rBg();rTyp();updSt(false);
 }
-
 function addP(){
   const n=$('pName').value.trim(),a=$('pAv').value.trim(),c=$('pCol').value;
   if(!n){alert('Введи имя');return}
@@ -270,162 +267,112 @@ function delP(id){
   personas.splice(i,1);if(activeId===id)activeId=personas[0]?.id||null;rAll();
 }
 
-/* ===== HTTP транспорт через ntfy ===== */
-async function postNtfy(obj){
+/* ===== отправка ===== */
+function sendRaw(str){
+  sendQ=sendQ.then(()=>fetch(`https://${srv}/${topic}`,{method:'POST',body:str,headers:{'Content-Type':'text/plain'},cache:'no-store'})).catch(()=>{}).then(()=>new Promise(r=>setTimeout(r,25)));
+}
+function splitByBytes(str,max){
+  const enc=new TextEncoder(),out=[];let cur='',curB=0;
+  for(const ch of str){
+    const b=enc.encode(ch).length;
+    if(curB+b>max&&cur){out.push(cur);cur='';curB=0}
+    cur+=ch;curB+=b;
+  }
+  if(cur)out.push(cur);
+  return out;
+}
+function postNtfy(obj){
   if(!topic)return;
+  const s=JSON.stringify(obj);
+  if(new TextEncoder().encode(s).length<=2600){sendRaw(s);return}
+  const cid=uid(),parts=splitByBytes(s,2200);
+  parts.forEach((part,i)=>sendRaw(JSON.stringify({type:'chunk',cid,i,n:parts.length,d:part})));
+}
+
+/* ===== приём ===== */
+async function pollOnce(){
+  if(polling||!topic||!mode)return;
+  polling=true;
   try{
-    await fetch(`https://${srv}/${topic}`,{
-      method:'POST',
-      body:JSON.stringify(obj),
-      headers:{'Content-Type':'text/plain'},
-      cache:'no-store'
-    });
-  }catch(e){}
-}
-
-function stopTransport(){
-  if(streamCtrl){try{streamCtrl.abort()}catch(e){};streamCtrl=null}
-  if(pollTimer){clearInterval(pollTimer);pollTimer=null}
-  clearTimeout(recT);
-}
-
-function startPing(){
-  if(pingTimer)clearInterval(pingTimer);
-  pingTimer=setInterval(()=>{
-    if(!mode)return;
-    postNtfy({type:'ping',fromGuest:mode==='guest'});
-    if(mode==='guest'&&myP&&Date.now()-lastHello>8000){
-      postNtfy({type:'hello',name:myP.name,avatar:myP.avatar,color:myP.color});
-      lastHello=Date.now();
-    }
-  },8000);
-}
-
-function startPolling(){
-  if(pollTimer)return;
-  const doPoll=async()=>{
-    if(!topic||!mode)return;
-    try{
-      const since=lastPoll?`&since=${Math.max(0,lastPoll-1)}`:'';
-      const r=await fetch(`https://${srv}/${topic}/json?poll=1${since}`,{cache:'no-store'});
-      if(!r.ok)return;
-      const txt=await r.text();
-      txt.split('\n').forEach(l=>{
-        l=l.trim();if(!l)return;
-        try{
-          const d=JSON.parse(l);
-          if(d.event==='message'&&d.message)onPay(d.message);
-        }catch(e){}
-      });
-      lastPoll=Math.floor(Date.now()/1000);
-    }catch(e){}
-  };
-  doPoll();
-  pollTimer=setInterval(doPoll,4000);
-}
-
-async function runStream(){
-  if(!topic||!mode)return false;
-  const ctrl=new AbortController();
-  streamCtrl=ctrl;
-  try{
-    const r=await Promise.race([
-      fetch(`https://${srv}/${topic}/json?since=5m`,{cache:'no-store',signal:ctrl.signal}),
-      new Promise((_,rej)=>setTimeout(()=>rej(new Error('timeout')),7000))
-    ]);
-    if(!r.ok||!r.body)throw new Error('bad');
-    if(pollTimer){clearInterval(pollTimer);pollTimer=null}
-    const reader=r.body.getReader();
-    const dec=new TextDecoder();
-    let buf='';
-    (async()=>{
-      try{
-        while(true){
-          const {done,value}=await reader.read();
-          if(done)break;
-          buf+=dec.decode(value,{stream:true});
-          let idx;
-          while((idx=buf.indexOf('\n'))>=0){
-            const line=buf.slice(0,idx).trim();
-            buf=buf.slice(idx+1);
-            if(!line)continue;
-            try{
-              const d=JSON.parse(line);
-              if(d.event==='message'&&d.message)onPay(d.message);
-            }catch(e){}
-          }
-        }
-      }catch(e){}
-      if(mode&&streamCtrl===ctrl){
-        streamCtrl=null;
-        recT=setTimeout(()=>{if(mode)startTransport()},2000);
+    const u=`https://${srv}/${topic}/json?poll=1${lastSince?`&since=${lastSince}`:''}&t=${Date.now()}`;
+    const r=await fetch(u,{cache:'no-store'});
+    if(!r.ok)return;
+    const txt=await r.text();
+    let maxT=lastSince;
+    txt.split('\n').forEach(line=>{
+      line=line.trim();if(!line)return;
+      let env;try{env=JSON.parse(line)}catch(e){return}
+      if(typeof env.time==='number'&&env.time>maxT)maxT=env.time;
+      if(env.id){
+        if(seenIds.has(env.id))return;
+        seenIds.add(env.id);
+        if(seenIds.size>1500)seenIds.clear();
       }
-    })();
-    return true;
-  }catch(e){
-    try{ctrl.abort()}catch(x){}
-    if(streamCtrl===ctrl)streamCtrl=null;
-    return false;
-  }
-}
-
-async function startTransport(){
-  stopTransport();
-  const ok=await runStream();
-  if(!ok&&mode){
-    startPolling();
-    recT=setTimeout(()=>{if(mode)startTransport()},7000);
-  }
+      if(env.event==='message'&&env.message)onPay(env.message);
+    });
+    if(maxT>0)lastSince=maxT;
+  }catch(e){}
+  finally{polling=false}
 }
 
 function onPay(raw){
   let d;try{d=JSON.parse(raw)}catch(e){return}
   if(!d||!d.type)return;
+  if(d.type==='chunk'){
+    const c=chunks[d.cid]||(chunks[d.cid]={parts:new Array(d.n),cnt:0});
+    if(c.parts[d.i]===undefined){
+      c.parts[d.i]=d.d;c.cnt++;
+      if(c.cnt===d.n){delete chunks[d.cid];onPay(c.parts.join(''))}
+    }
+    return;
+  }
   if(d.type==='ping'){
     const other=(mode==='host'&&d.fromGuest)||(mode==='guest'&&!d.fromGuest);
-    if(other){
-      markOn();
-      if(mode==='host'&&Date.now()-lastSync>5000){postNtfy({type:'sync',messages,bg});lastSync=Date.now()}
-      if(mode==='guest'&&myP&&Date.now()-lastHello>5000){postNtfy({type:'hello',name:myP.name,avatar:myP.avatar,color:myP.color});lastHello=Date.now()}
-    }
+    if(other)markOn();
     return;
   }
   if(d.type==='hello'&&mode==='host'){
     guestP={name:d.name||GDEF_N,avatar:d.avatar||GDEF_A,color:d.color||hColor(d.name)};
     markOn();gTyp=false;clearTimeout(gTypT);rTyp();
-    postNtfy({type:'sync',messages,bg});lastSync=Date.now();return;
+    postNtfy({type:'sync',messages,bg});
+    return;
   }
   if(d.type==='sync'&&mode==='guest'){
-    const map=new Map();(d.messages||[]).forEach(m=>map.set(m.id,m));messages.forEach(m=>{if(!map.has(m.id))map.set(m.id,m)});
+    const map=new Map();(d.messages||[]).forEach(m=>map.set(m.id,m));
+    messages.forEach(m=>{if(!map.has(m.id))map.set(m.id,m)});
     messages=Array.from(map.values());
     if(d.bg!==undefined){bg=d.bg||null;rBg()}
-    rMsgs();markOn();
-    if(myP&&Date.now()-lastHello>3000){postNtfy({type:'hello',name:myP.name,avatar:myP.avatar,color:myP.color});lastHello=Date.now()}
+    rMsgs();markOn();gotSync=true;
     return;
   }
   if(d.type==='msg'){
-    if(mode==='host'&&!d.fromGuest)return;
-    if(mode==='guest'&&d.fromGuest){if(!messages.some(m=>m.id===d.id)){messages.push(d);rMsgs()}return}
-    if(mode==='host'&&d.fromGuest){
-      if(messages.some(m=>m.id===d.id))return;
-      if(!guestP)guestP={name:d.name,avatar:d.avatar,color:d.color};
-      messages.push(d);gTyp=false;clearTimeout(gTypT);rTyp();rMsgs();markOn();
-    }else if(mode==='guest'&&!d.fromGuest){
-      if(messages.some(m=>m.id===d.id))return;
-      messages.push(d);hTyp=false;clearTimeout(hTypT);rTyp();rMsgs();markOn();
+    if(d.fromGuest){
+      if(mode==='host'){
+        if(messages.some(m=>m.id===d.id))return;
+        if(!guestP)guestP={name:d.name,avatar:d.avatar,color:d.color};
+        messages.push(d);gTyp=false;clearTimeout(gTypT);rTyp();rMsgs();markOn();
+      }else{
+        if(!messages.some(m=>m.id===d.id)){messages.push(d);rMsgs()}
+      }
+    }else{
+      if(mode==='guest'){
+        if(messages.some(m=>m.id===d.id))return;
+        messages.push(d);hTyp=false;clearTimeout(hTypT);rTyp();rMsgs();markOn();
+      }
     }
     return;
   }
   if(d.type==='bg'&&mode==='guest'){bg=d.bg||null;rBg();return}
   if(d.type==='clear'&&mode==='guest'){messages=[];rMsgs();return}
   if(d.type==='typing'||d.type==='typing-stop'){
-    const other=(mode==='host'&&d.fromGuest)||(mode==='guest'&&!d.fromGuest);if(!other)return;
+    const other=(mode==='host'&&d.fromGuest)||(mode==='guest'&&!d.fromGuest);
+    if(!other)return;
     if(d.type==='typing-stop'){
       if(mode==='host'){gTyp=false;clearTimeout(gTypT)}else{hTyp=false;clearTimeout(hTypT)}
       rTyp();
     }else{
-      if(mode==='host'){gTyp=true;clearTimeout(gTypT);gTypT=setTimeout(()=>{gTyp=false;rTyp()},4500)}
-      else{hTyp=true;hTypP={name:d.name||'Хост',avatar:d.avatar||'👤',color:d.color||'#4f8cff'};clearTimeout(hTypT);hTypT=setTimeout(()=>{hTyp=false;rTyp()},4500)}
+      if(mode==='host'){gTyp=true;clearTimeout(gTypT);gTypT=setTimeout(()=>{gTyp=false;rTyp()},4000)}
+      else{hTyp=true;hTypP={name:d.name||'Хост',avatar:d.avatar||'👤',color:d.color||'#4f8cff'};clearTimeout(hTypT);hTypT=setTimeout(()=>{hTyp=false;rTyp()},4000)}
       rTyp();
     }
     markOn();
@@ -468,51 +415,62 @@ function procImg(f){
   });
 }
 
+/* ===== запуск транспорта ===== */
+function startPoll(){
+  if(pollT)clearInterval(pollT);
+  polling=false;pollOnce();
+  pollT=setInterval(pollOnce,3000);
+}
+function startPing(){
+  if(pingT)clearInterval(pingT);
+  const loop=()=>{
+    if(!mode)return;
+    postNtfy({type:'ping',fromGuest:mode==='guest'});
+    if(mode==='guest'&&!gotSync)postNtfy({type:'hello',name:myP.name,avatar:myP.avatar,color:myP.color});
+  };
+  loop();
+  pingT=setInterval(loop,10000);
+}
 async function testServer(sv){
   try{
-    const r=await fetch(`https://${sv}/${topic}/json?poll=1`,{cache:'no-store'});
+    const r=await fetch(`https://${sv}/${topic}/json?poll=1&t=${Date.now()}`,{cache:'no-store'});
     if(!r.ok)return false;
-    const t=await r.text();
-    const tr=t.trim();
-    return !tr || tr.startsWith('{');
+    const t=(await r.text()).trim();
+    return !t||t.startsWith('{');
   }catch(e){return false}
 }
 
 async function createRoom(){
-  code=genCode();topic='ulyana_chat_v6_'+code.toLowerCase();
+  code=genCode();topic='ulyana_chat_v7_'+code.toLowerCase();
   let ok=false;
-  for(const sv of SERVERS){
-    if(await testServer(sv)){srv=sv;ok=true;break}
-  }
+  for(const sv of SERVERS){if(await testServer(sv)){srv=sv;ok=true;break}}
   if(!ok){alert('Сервер связи недоступен. Проверь интернет.');return}
   $('rcode').textContent=code;
   $('hint').textContent='Отправь ссылку Ульяне';
   $('copyBtn').classList.add('on');
-  enterApp('host');updSt(false);
-  startTransport();
-  startPing();
+  enterApp('host');
+  lastSince=0;seenIds.clear();chunks={};gotSync=false;
+  startPoll();startPing();
   postNtfy({type:'ping',fromGuest:false});
 }
 
 async function joinRoom(c,n,a,s){
   c=(c||'').trim().toUpperCase();n=(n||'').trim()||GDEF_N;
   if(!c){alert('Введи код');return}
-  code=c;topic='ulyana_chat_v6_'+c.toLowerCase();
+  code=c;topic='ulyana_chat_v7_'+c.toLowerCase();
   myP={name:n,avatar:(a||'').trim()||GDEF_A,color:hColor(n)};
   const list=s?[s,...SERVERS.filter(x=>x!==s)]:SERVERS;
   let ok=false;
-  for(const sv of list){
-    if(await testServer(sv)){srv=sv;ok=true;break}
-  }
+  for(const sv of list){if(await testServer(sv)){srv=sv;ok=true;break}}
   if(!ok){
     alert('Не удалось подключиться. Проверь код и интернет.');
     if(autoJoin){history.replaceState(null,'',location.pathname);location.reload()}
     return;
   }
   enterApp('guest');
-  startTransport();
-  startPing();
-  postNtfy({type:'hello',name:myP.name,avatar:myP.avatar,color:myP.color});lastHello=Date.now();
+  lastSince=0;seenIds.clear();chunks={};gotSync=false;
+  startPoll();startPing();
+  postNtfy({type:'hello',name:myP.name,avatar:myP.avatar,color:myP.color});
   postNtfy({type:'ping',fromGuest:true});
 }
 
@@ -550,13 +508,6 @@ function initApp(){
     if(!$('msgInput').value.trim()){clearTimeout(typStopT);sendTypStop();return}
     if(Date.now()-lastTyp>2500)sendTypNow();
     clearTimeout(typStopT);typStopT=setTimeout(sendTypStop,3200);
-  });
-  document.addEventListener('visibilitychange',()=>{
-    if(!document.hidden&&mode){
-      postNtfy({type:'ping',fromGuest:mode==='guest'});
-      if(mode==='guest'&&myP)postNtfy({type:'hello',name:myP.name,avatar:myP.avatar,color:myP.color});
-      if(!streamCtrl)startTransport();
-    }
   });
 }
 
